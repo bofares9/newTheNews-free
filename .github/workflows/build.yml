@@ -1,0 +1,88 @@
+name: Build TheNews
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          rm -rf TheNews
+          unzip -q -o TheNews-iOS.zip
+          ls -la TheNews
+
+      - name: Select latest Xcode 26
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Download Arabic fonts (Amiri + Noto Naskh)
+        working-directory: TheNews/Resources/Fonts
+        run: |
+          curl -fsSL -o Amiri-Regular.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf || echo "::warning::Amiri-Regular not downloaded"
+          curl -fsSL -o Amiri-Bold.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf || echo "::warning::Amiri-Bold not downloaded"
+          curl -fsSL -o NotoNaskhArabic-Regular.ttf https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoNaskhArabic/hinted/ttf/NotoNaskhArabic-Regular.ttf || echo "::warning::NotoNaskh-Regular not downloaded"
+          curl -fsSL -o NotoNaskhArabic-Bold.ttf https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoNaskhArabic/hinted/ttf/NotoNaskhArabic-Bold.ttf || echo "::warning::NotoNaskh-Bold not downloaded"
+          find . -type f -size 0 -delete
+          ls -la
+
+      - name: Install tools
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode project
+        working-directory: TheNews
+        run: xcodegen generate
+
+      - name: Build
+        working-directory: TheNews
+        run: |
+          set -o pipefail
+          xcodebuild -project TheNews.xcodeproj -target TheNews -configuration Release \
+            -sdk iphoneos -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            SYMROOT="$PWD/build" build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" || true
+          test -d build/Release-iphoneos/TheNews.app
+
+      - name: Show errors
+        if: failure()
+        run: grep -n "error:" TheNews/build.log | head -80 || true
+
+      - name: Package IPA
+        run: |
+          APP="TheNews/build/Release-iphoneos/TheNews.app"
+          ls "$APP/PlugIns" || echo "::warning::no widget extension found"
+          for EXT in "$APP"/PlugIns/*.appex; do
+            if [ -d "$EXT" ]; then ldid -S "$EXT/$(basename "$EXT" .appex)"; fi
+          done
+          ldid -S "$APP/TheNews"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry TheNews.ipa Payload
+          ls -la TheNews.ipa
+
+      - name: Publish release (.ipa)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" TheNews.ipa \
+            --title "TheNews — بناء ${{ github.run_number }}" \
+            --notes "TheNews للآيفون، نسخة 1.3 (بناء ${{ github.run_number }})" \
+            --latest
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: TheNews/build.log
